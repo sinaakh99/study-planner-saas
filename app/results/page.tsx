@@ -1,15 +1,10 @@
+import EditableSchedule from "./EditableSchedule";
+
 type SearchParams = {
-  course1?: string;
-  examDate1?: string;
-  difficulty1?: string;
-  course2?: string;
-  examDate2?: string;
-  difficulty2?: string;
-  hoursPerWeek?: string;
-  selectedDays?: string;
+  [key: string]: string | undefined;
 };
 
-type CourseInput = {
+export type CourseInput = {
   name: string;
   examDate: string;
   difficulty: number;
@@ -21,27 +16,55 @@ type WeightedCourse = CourseInput & {
   allocatedHours: number;
 };
 
-type StudyBlock = {
+export type StudyBlock = {
   day: string;
   course: string;
   sessionType: string;
   hours: number;
 };
 
+type PhasePlan = {
+  title: string;
+  activeCourses: WeightedCourse[];
+};
+
 function roundToOne(num: number) {
   return Math.round(num * 10) / 10;
+}
+
+function parseLocalDate(dateString: string) {
+  const [year, month, day] = dateString.split("-").map(Number);
+  return new Date(year, month - 1, day);
 }
 
 function daysUntilExam(examDate: string) {
   if (!examDate) return 30;
 
-  const today = new Date();
-  const exam = new Date(examDate);
+  const exam = parseLocalDate(examDate);
 
-  const diffMs = exam.getTime() - today.getTime();
+  const today = new Date();
+  const todayLocal = new Date(
+    today.getFullYear(),
+    today.getMonth(),
+    today.getDate()
+  );
+
+  const diffMs = exam.getTime() - todayLocal.getTime();
   const diffDays = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
 
   return Math.max(diffDays, 1);
+}
+
+function formatDate(dateString: string) {
+  if (!dateString) return "No exam date";
+
+  const date = parseLocalDate(dateString);
+
+  return date.toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
 }
 
 function buildCourseWeights(
@@ -128,7 +151,13 @@ function splitDayIntoBlocks(
 ) {
   if (chosenCourses.length === 0) return [];
 
-  if (chosenCourses.length === 1 || dayHours < 2) {
+  let blockCount = 1;
+  if (dayHours >= 4.5) blockCount = 3;
+  else if (dayHours >= 2) blockCount = 2;
+
+  blockCount = Math.min(blockCount, chosenCourses.length);
+
+  if (blockCount === 1) {
     return [
       {
         courseName: chosenCourses[0].name,
@@ -137,27 +166,24 @@ function splitDayIntoBlocks(
     ];
   }
 
-  const first = chosenCourses[0];
-  const second = chosenCourses[1];
-  const totalRemaining = first.remaining + second.remaining;
+  const selected = chosenCourses.slice(0, blockCount);
+  const totalRemaining = selected.reduce((sum, c) => sum + c.remaining, 0);
 
-  let firstHours = roundToOne(dayHours * (first.remaining / totalRemaining));
-  let secondHours = roundToOne(dayHours - firstHours);
+  let blocks = selected.map((course) => ({
+    courseName: course.name,
+    hours: roundToOne(dayHours * (course.remaining / totalRemaining)),
+  }));
 
-  if (firstHours < 0.5) {
-    firstHours = 0.5;
-    secondHours = roundToOne(dayHours - firstHours);
+  const currentTotal = roundToOne(blocks.reduce((sum, b) => sum + b.hours, 0));
+  const diff = roundToOne(dayHours - currentTotal);
+
+  if (blocks.length > 0 && diff !== 0) {
+    blocks[0].hours = roundToOne(blocks[0].hours + diff);
   }
 
-  if (secondHours < 0.5) {
-    secondHours = 0.5;
-    firstHours = roundToOne(dayHours - secondHours);
-  }
+  blocks = blocks.filter((block) => block.hours > 0);
 
-  return [
-    { courseName: first.name, hours: firstHours },
-    { courseName: second.name, hours: secondHours },
-  ].filter((block) => block.hours > 0);
+  return blocks;
 }
 
 function generateStudyPlan(
@@ -175,14 +201,7 @@ function generateStudyPlan(
     "mock quiz",
   ];
 
-  if (courses.length === 0) {
-    return {
-      blocks: [] as StudyBlock[],
-      courseHours: [] as WeightedCourse[],
-    };
-  }
-
-  if (selectedDays.length === 0) {
+  if (courses.length === 0 || selectedDays.length === 0) {
     return {
       blocks: [] as StudyBlock[],
       courseHours: [] as WeightedCourse[],
@@ -205,7 +224,7 @@ function generateStudyPlan(
     const day = selectedDays[i];
     const dayHours = dailyHours[i];
 
-    const chosenCourses = chooseTopCourses(remainingCourses, 2);
+    const chosenCourses = chooseTopCourses(remainingCourses, 3);
     const dayBlocks = splitDayIntoBlocks(dayHours, chosenCourses);
 
     for (const block of dayBlocks) {
@@ -236,20 +255,76 @@ function generateStudyPlan(
   };
 }
 
+function extractCourses(params: SearchParams): CourseInput[] {
+  const courses: CourseInput[] = [];
+  let index = 1;
+
+  while (params[`course${index}`]) {
+    const name = params[`course${index}`]?.trim() || "";
+    const examDate = params[`examDate${index}`] || "";
+    const difficulty = Number(params[`difficulty${index}`] || 3);
+
+    if (name) {
+      courses.push({
+        name,
+        examDate,
+        difficulty,
+      });
+    }
+
+    index++;
+  }
+
+  return courses;
+}
+
+function buildPhases(courses: CourseInput[], hoursPerWeek: number): PhasePlan[] {
+  const datedCourses = [...courses]
+    .filter((course) => course.examDate)
+    .sort(
+      (a, b) =>
+        parseLocalDate(a.examDate).getTime() -
+        parseLocalDate(b.examDate).getTime()
+    );
+
+  const uniqueExamDates = [...new Set(datedCourses.map((c) => c.examDate))];
+  const phases: PhasePlan[] = [];
+
+  if (courses.length > 0) {
+    phases.push({
+      title: "Current phase",
+      activeCourses: buildCourseWeights(courses, hoursPerWeek),
+    });
+  }
+
+  for (let i = 0; i < uniqueExamDates.length; i++) {
+    const date = uniqueExamDates[i];
+
+    const remainingCourses = courses.filter((course) => {
+      if (!course.examDate) return true;
+      return (
+        parseLocalDate(course.examDate).getTime() >
+        parseLocalDate(date).getTime()
+      );
+    });
+
+    if (remainingCourses.length > 0) {
+      phases.push({
+        title: `After ${formatDate(date)}`,
+        activeCourses: buildCourseWeights(remainingCourses, hoursPerWeek),
+      });
+    }
+  }
+
+  return phases;
+}
+
 export default async function ResultsPage({
   searchParams,
 }: {
   searchParams: Promise<SearchParams>;
 }) {
   const params = await searchParams;
-
-  const course1 = params.course1?.trim() || "";
-  const examDate1 = params.examDate1 || "";
-  const difficulty1 = Number(params.difficulty1 || 3);
-
-  const course2 = params.course2?.trim() || "";
-  const examDate2 = params.examDate2 || "";
-  const difficulty2 = Number(params.difficulty2 || 3);
 
   const hoursPerWeek = Number(params.hoursPerWeek || 10);
 
@@ -259,23 +334,7 @@ export default async function ResultsPage({
       .map((day) => day.trim())
       .filter(Boolean) || [];
 
-  const courses: CourseInput[] = [];
-
-  if (course1) {
-    courses.push({
-      name: course1,
-      examDate: examDate1,
-      difficulty: difficulty1,
-    });
-  }
-
-  if (course2) {
-    courses.push({
-      name: course2,
-      examDate: examDate2,
-      difficulty: difficulty2,
-    });
-  }
+  const courses = extractCourses(params);
 
   const { blocks, courseHours } = generateStudyPlan(
     courses,
@@ -283,17 +342,15 @@ export default async function ResultsPage({
     selectedDays
   );
 
-  const groupedByDay = selectedDays.map((day) => ({
-    day,
-    blocks: blocks.filter((block) => block.day === day),
-  }));
+  const phases = buildPhases(courses, hoursPerWeek);
 
   return (
     <main className="min-h-screen bg-slate-50 px-6 py-12 text-slate-900">
       <div className="mx-auto max-w-4xl rounded-2xl bg-white p-8 shadow-sm">
         <h1 className="text-3xl font-bold">Your Study Plan</h1>
         <p className="mt-2 text-slate-600">
-          Here is your generated schedule based on workload, difficulty, exam timing, and your available days.
+          Here is your generated schedule based on workload, difficulty, exam
+          timing, and your available days.
         </p>
 
         <div className="mt-8 rounded-2xl bg-slate-100 p-6">
@@ -304,6 +361,9 @@ export default async function ResultsPage({
           <p className="mt-2">
             <strong>Available days:</strong>{" "}
             {selectedDays.length > 0 ? selectedDays.join(", ") : "None selected"}
+          </p>
+          <p className="mt-2">
+            <strong>Total courses:</strong> {courseHours.length}
           </p>
 
           <div className="mt-4 space-y-3">
@@ -320,7 +380,8 @@ export default async function ResultsPage({
                     <strong>Difficulty:</strong> {course.difficulty}/5
                   </p>
                   <p>
-                    <strong>Estimated weekly allocation:</strong> {course.allocatedHours} hours
+                    <strong>Estimated weekly allocation:</strong>{" "}
+                    {course.allocatedHours} hours
                   </p>
                 </div>
               ))
@@ -330,32 +391,35 @@ export default async function ResultsPage({
           </div>
         </div>
 
-        <div className="mt-8">
-          <h2 className="text-xl font-semibold">Weekly Schedule</h2>
+        <EditableSchedule
+          initialBlocks={blocks}
+          initialCourses={courses}
+          selectedDays={selectedDays}
+          plannedTotalHours={hoursPerWeek}
+        />
 
+        <div className="mt-10">
+          <h2 className="text-xl font-semibold">Upcoming Plan Changes</h2>
           <div className="mt-4 space-y-4">
-            {groupedByDay.map(({ day, blocks }) => (
-              <div key={day} className="rounded-2xl border border-slate-200 p-5">
-                <h3 className="text-lg font-semibold">{day}</h3>
-
-                {blocks.length > 0 ? (
-                  <div className="mt-3 space-y-3">
-                    {blocks.map((block, index) => (
-                      <div
-                        key={`${day}-${index}`}
-                        className="rounded-xl bg-slate-50 p-4"
-                      >
-                        <p className="font-medium">{block.course}</p>
-                        <p className="text-slate-600">{block.sessionType}</p>
-                        <p className="mt-1 text-sm text-slate-500">
-                          {block.hours} hour{block.hours === 1 ? "" : "s"}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="mt-3 text-slate-500">No study block assigned.</p>
-                )}
+            {phases.map((phase, index) => (
+              <div key={index} className="rounded-2xl border border-slate-200 p-5">
+                <h3 className="text-lg font-semibold">{phase.title}</h3>
+                <div className="mt-3 space-y-3">
+                  {phase.activeCourses.map((course, courseIndex) => (
+                    <div
+                      key={courseIndex}
+                      className="rounded-xl bg-slate-50 p-4"
+                    >
+                      <p className="font-medium">{course.name}</p>
+                      <p className="text-slate-600">
+                        Difficulty: {course.difficulty}/5
+                      </p>
+                      <p className="text-sm text-slate-500">
+                        Weekly allocation: {course.allocatedHours} hours
+                      </p>
+                    </div>
+                  ))}
+                </div>
               </div>
             ))}
           </div>
